@@ -1,0 +1,355 @@
+// Modified for MoveSnek by CLOUDUH, 2026. See NOTICE.
+import AppKit
+import Darwin
+import Foundation
+import Network
+
+/// Coordinates background service coordinator behavior.
+@MainActor final class BackgroundServiceCoordinator {
+    static let shared = BackgroundServiceCoordinator()
+
+    let softwareUpdateSession = SoftwareUpdateSession()
+
+    nonisolated static let backgroundServiceEnabledDefaultsKey = "backgroundServiceEnabled"
+    nonisolated static let menuBarIconDefaultsKey = "showMenuBarIcon"
+    nonisolated static let menuBarIconDidChangeNotification = Notification.Name("io.opensnek.OpenSnek.menuBarIconDidChange")
+    nonisolated static let launchAtStartupDefaultsKey = "launchServiceAtStartup"
+    nonisolated static let launchAtStartupDidChangeNotification = Notification.Name("io.opensnek.OpenSnek.launchAtStartupDidChange")
+    nonisolated static let endpointDefaultsKey = "backgroundServiceEndpoint"
+    nonisolated static let portDefaultsKey = "backgroundServicePort"
+    nonisolated static let pidDefaultsKey = "backgroundServicePID"
+    /// Captures running app state.
+    struct RunningAppSnapshot: Equatable {
+        let processIdentifier: pid_t
+        let activationPolicy: NSApplication.ActivationPolicy
+        let isActive: Bool
+        let isTerminated: Bool
+    }
+
+    private let defaults: UserDefaults
+    private let defaultsDomainName: String?
+    private let preferencesNotificationCenter: NotificationCenter
+    private let fileManager: FileManager
+    private let launchAgentsDirectoryURL: URL?
+    private var serviceHost: BackgroundServiceHost?
+    private var launchingServiceProcess: Process?
+    private var serviceInstanceLock: Int32?
+    var launchPresentationProvider: (() async -> ServiceLaunchPresentation?)?
+
+    init(defaults: UserDefaults = .standard, defaultsDomainName: String? = Bundle.main.bundleIdentifier, preferencesNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(), fileManager: FileManager = .default, launchAgentsDirectoryURL: URL? = nil) {
+        self.defaults = defaults
+        self.defaultsDomainName = defaultsDomainName
+        self.preferencesNotificationCenter = preferencesNotificationCenter
+        self.fileManager = fileManager
+        self.launchAgentsDirectoryURL = launchAgentsDirectoryURL
+        self.defaults.register(defaults: [Self.backgroundServiceEnabledDefaultsKey: true, Self.menuBarIconDefaultsKey: true, Self.launchAtStartupDefaultsKey: false])
+    }
+
+    var backgroundServiceEnabled: Bool { defaults.bool(forKey: Self.backgroundServiceEnabledDefaultsKey) }
+
+    var menuBarIconVisible: Bool { defaults.bool(forKey: Self.menuBarIconDefaultsKey) }
+
+    var launchAtStartupEnabled: Bool { defaults.bool(forKey: Self.launchAtStartupDefaultsKey) }
+
+    var isCurrentProcessService: Bool { OpenSnekProcessRole.current.isService }
+
+    var serviceProcessIdentifier: Int32? {
+        guard let pid = Int32(exactly: defaults.integer(forKey: Self.pidDefaultsKey)), pid > 0 else { return nil }
+        return pid
+    }
+
+    func registerServiceHostIfNeeded(backend: LocalBridgeBackend, remoteClientPresenceHandler: @escaping @MainActor @Sendable (CrossProcessClientPresence) -> Void, remoteClientDisconnectHandler: @escaping @MainActor @Sendable (Int32) -> Void) async throws {
+        guard isCurrentProcessService else { return }
+        guard serviceHost == nil else { return }
+        let host = try BackgroundServiceHost(backend: backend, defaults: defaults, remoteClientPresenceHandler: remoteClientPresenceHandler, remoteClientDisconnectHandler: remoteClientDisconnectHandler)
+        serviceHost = host
+        do { try await host.start() } catch {
+            if serviceHost === host { stopCurrentServiceHostIfNeeded() }
+            throw error
+        }
+    }
+
+    func stopCurrentServiceHostIfNeeded() {
+        serviceHost?.stop()
+        serviceHost = nil
+    }
+
+    func requestOpenSettingsForConnectedClients() async -> Bool {
+        guard let serviceHost else { return false }
+        return await serviceHost.requestOpenSettingsForConnectedClients()
+    }
+
+    func setBackgroundServiceEnabled(_ enabled: Bool) { defaults.set(enabled, forKey: Self.backgroundServiceEnabledDefaultsKey) }
+
+    func setMenuBarIconVisible(_ visible: Bool) {
+        defaults.set(visible, forKey: Self.menuBarIconDefaultsKey)
+        // Publish only after the other process can read the updated preference.
+        defaults.synchronize()
+        postPreferenceChange(Self.menuBarIconDidChangeNotification)
+    }
+
+    func addMenuBarIconObserver(_ handler: @escaping @MainActor () -> Void) -> NSObjectProtocol { preferencesNotificationCenter.addObserver(forName: Self.menuBarIconDidChangeNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { handler() } } }
+
+    func setLaunchAtStartupEnabled(_ enabled: Bool) throws {
+        defaults.set(enabled, forKey: Self.launchAtStartupDefaultsKey)
+        if enabled { try installLaunchAgent() } else { try removeLaunchAgent() }
+        postPreferenceChange(Self.launchAtStartupDidChangeNotification)
+    }
+
+    func addLaunchAtStartupObserver(_ handler: @escaping @MainActor () -> Void) -> NSObjectProtocol { preferencesNotificationCenter.addObserver(forName: Self.launchAtStartupDidChangeNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { handler() } } }
+
+    func removePreferencesObserver(_ observer: NSObjectProtocol) { preferencesNotificationCenter.removeObserver(observer) }
+
+    func synchronizeLaunchAgentIfNeeded() throws {
+        guard launchAtStartupEnabled else { return }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        try synchronizeLaunchAgentIfNeeded(executablePath: executableURL.path, workingDirectoryPath: Bundle.main.bundleURL.deletingLastPathComponent().path)
+    }
+
+    func synchronizeLaunchAgentIfNeeded(executablePath: String, workingDirectoryPath: String) throws {
+        guard launchAtStartupEnabled else { return }
+
+        let expectedPlist = Self.launchAgentPropertyList(executablePath: executablePath, workingDirectoryPath: workingDirectoryPath)
+        if let currentPlist = currentLaunchAgentPropertyList(), NSDictionary(dictionary: currentPlist).isEqual(to: expectedPlist) { return }
+
+        try installLaunchAgent(executablePath: executablePath, workingDirectoryPath: workingDirectoryPath)
+    }
+
+    func makeBackendForCurrentMode() async throws -> any DeviceBackend {
+        if isCurrentProcessService {
+            AppLog.info("Service", "using local bridge backend in service process")
+            return LocalBridgeBackend.shared
+        }
+        if let backend = try await connectToRunningService() {
+            AppLog.info("Service", "using background service backend from running service")
+            return backend
+        }
+        guard backgroundServiceEnabled else {
+            AppLog.info("Service", "using local bridge backend because background service is disabled")
+            return LocalBridgeBackend.shared
+        }
+        AppLog.info("Service", "launching background service backend")
+        return try await connectOrLaunchService()
+    }
+
+    func connectOrLaunchService() async throws -> any DeviceBackend {
+        if let backend = try await connectToRunningService() { return backend }
+        try Task.checkCancellation()
+        try launchServiceProcess()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if let backend = try await connectToRunningService() { return backend }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        throw NSError(domain: "OpenSnek.Service", code: 1, userInfo: [NSLocalizedDescriptionKey: "Background service did not start in time"])
+    }
+
+    func publishedServiceBackend() -> IPCDeviceBackend? {
+        guard isServiceProcessAlive, let value = UInt16(exactly: defaults.integer(forKey: Self.portDefaultsKey)), value > 0, let port = NWEndpoint.Port(rawValue: value) else { return nil }
+        return IPCDeviceBackend(port: port)
+    }
+
+    func connectToRunningService() async throws -> IPCDeviceBackend? {
+        // A newly launching host can publish while this process reads stale defaults.
+        guard let backend = publishedServiceBackend() else { return nil }
+        let portValue = defaults.integer(forKey: Self.portDefaultsKey)
+        let isReachable = await backend.ping()
+        try Task.checkCancellation()
+        guard isReachable else {
+            AppLog.warning("Service", "background service ping failed pid=\(serviceProcessIdentifier ?? 0) port=\(portValue)")
+            return nil
+        }
+        AppLog.debug("Service", "background service ping ok pid=\(serviceProcessIdentifier ?? 0) port=\(portValue)")
+        return backend
+    }
+
+    func launchServiceProcess() throws {
+        guard !softwareUpdateSession.isActive else { throw SoftwareUpdateSession.PreparationError.alreadyUpdating }
+        guard !isCurrentProcessService else { return }
+        if launchingServiceProcess?.isRunning == true { return }
+
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = ["--service-mode"]
+        process.currentDirectoryURL = Bundle.main.bundleURL.deletingLastPathComponent()
+        try process.run()
+        launchingServiceProcess = process
+    }
+
+    /// Hold ownership for the service process lifetime, including before endpoint publication.
+    func acquireServiceInstanceLock() -> Bool {
+        if serviceInstanceLock != nil { return true }
+        do {
+            let directory = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OpenSnek", isDirectory: true)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let path = directory.appendingPathComponent("service.lock").path
+            let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
+                serviceInstanceLock = descriptor
+                return true
+            }
+            let error = errno
+            close(descriptor)
+            if error == EWOULDBLOCK { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+        } catch {
+            AppLog.error("Service", "cannot acquire service instance lock: \(error.localizedDescription)")
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    func launchFullAppProcess(arguments: [String] = []) async {
+        if let existingApp = existingForegroundAppInstance() {
+            _ = existingApp.unhide()
+            _ = existingApp.activate(options: [.activateAllWindows])
+            return
+        }
+
+        if await serviceHost?.requestOpenMainWindow() == true { return }
+
+        let presentation = await launchPresentationProvider?()
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension == "app" {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.createsNewApplicationInstance = true
+            configuration.arguments = arguments
+            if let encoded = presentation?.encoded { configuration.environment = [ServiceLaunchPresentation.environmentKey: encoded] }
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { _, error in if let error { AppLog.error("Service", "launchFullAppProcess failed: \(error.localizedDescription)") } }
+            return
+        }
+
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = arguments
+        if let encoded = presentation?.encoded { process.environment = ProcessInfo.processInfo.environment.merging([ServiceLaunchPresentation.environmentKey: encoded]) { _, new in new } }
+        process.currentDirectoryURL = Bundle.main.bundleURL.deletingLastPathComponent()
+        do { try process.run() } catch { AppLog.error("Service", "launchFullAppProcess failed: \(error.localizedDescription)") }
+    }
+
+    var otherRunningApplicationPIDs: [Int32] {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else { return [] }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }.map(\.processIdentifier)
+    }
+
+    func terminateOtherRunningApplicationInstances() {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else { return }
+        let runningApplications = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+        let targets = Self.otherRunningApplicationsToTerminate(
+            in: runningApplications.map { RunningAppSnapshot(processIdentifier: $0.processIdentifier, activationPolicy: $0.activationPolicy, isActive: $0.isActive, isTerminated: $0.isTerminated) }, excluding: ProcessInfo.processInfo.processIdentifier)
+
+        for target in targets {
+            guard let application = runningApplications.first(where: { $0.processIdentifier == target.processIdentifier }) else { continue }
+            if !application.terminate() {
+                AppLog.warning("Service", "terminate() declined by pid=\(application.processIdentifier); force terminating")
+                _ = application.forceTerminate()
+            }
+        }
+    }
+
+    func stopServiceProcess() {
+        guard let pid = serviceProcessIdentifier else { return }
+        if isInstalledServiceProcess(pid) { kill(pid, SIGTERM) }
+        defaults.removeObject(forKey: Self.endpointDefaultsKey)
+        defaults.removeObject(forKey: Self.portDefaultsKey)
+        defaults.removeObject(forKey: Self.pidDefaultsKey)
+    }
+
+    func resetPersistentState() throws {
+        if isCurrentProcessService {
+            stopCurrentServiceHostIfNeeded()
+            defaults.removeObject(forKey: Self.endpointDefaultsKey)
+            defaults.removeObject(forKey: Self.portDefaultsKey)
+            defaults.removeObject(forKey: Self.pidDefaultsKey)
+        } else {
+            stopServiceProcess()
+        }
+
+        try removeLaunchAgent()
+
+        if let defaultsDomainName, !defaultsDomainName.isEmpty { defaults.removePersistentDomain(forName: defaultsDomainName) } else { for key in defaults.dictionaryRepresentation().keys { defaults.removeObject(forKey: key) } }
+        defaults.synchronize()
+    }
+
+    var isServiceProcessAlive: Bool {
+        guard let pid = serviceProcessIdentifier else { return false }
+        return isInstalledServiceProcess(pid)
+    }
+
+    private func isInstalledServiceProcess(_ pid: pid_t) -> Bool {
+        guard pid != getpid() else { return false }
+        var path = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        guard let executable = String(bytes: path.prefix(while: { $0 != 0 }), encoding: .utf8) else { return false }
+        return URL(fileURLWithPath: executable).resolvingSymlinksInPath() == executableURL
+    }
+
+    private var executableURL: URL { URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath() }
+
+    private func postPreferenceChange(_ name: Notification.Name) {
+        if let distributedCenter = preferencesNotificationCenter as? DistributedNotificationCenter {
+            distributedCenter.postNotificationName(name, object: defaultsDomainName, userInfo: nil, deliverImmediately: true)
+            return
+        }
+
+        preferencesNotificationCenter.post(name: name, object: nil)
+    }
+
+    private func existingForegroundAppInstance() -> NSRunningApplication? {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else { return nil }
+        let runningApplications = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+        guard
+            let preferred = Self.preferredReusableApplication(
+                in: runningApplications.map { RunningAppSnapshot(processIdentifier: $0.processIdentifier, activationPolicy: $0.activationPolicy, isActive: $0.isActive, isTerminated: $0.isTerminated) }, excluding: ProcessInfo.processInfo.processIdentifier)
+        else { return nil }
+        return runningApplications.first { $0.processIdentifier == preferred.processIdentifier }
+    }
+
+    nonisolated static func preferredReusableApplication(in runningApplications: [RunningAppSnapshot], excluding currentProcessIdentifier: pid_t) -> RunningAppSnapshot? {
+        runningApplications.filter { $0.processIdentifier != currentProcessIdentifier && !$0.isTerminated && $0.activationPolicy == .regular }.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive && !rhs.isActive }
+            return lhs.processIdentifier < rhs.processIdentifier
+        }.first
+    }
+
+    nonisolated static func otherRunningApplicationsToTerminate(in runningApplications: [RunningAppSnapshot], excluding currentProcessIdentifier: pid_t) -> [RunningAppSnapshot] {
+        runningApplications.filter { $0.processIdentifier != currentProcessIdentifier && !$0.isTerminated }.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive && !rhs.isActive }
+            if lhs.activationPolicy != rhs.activationPolicy { return lhs.activationPolicy == .regular && rhs.activationPolicy != .regular }
+            return lhs.processIdentifier < rhs.processIdentifier
+        }
+    }
+
+    private var launchAgentURL: URL {
+        let libraryURL = launchAgentsDirectoryURL ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true).appendingPathComponent("LaunchAgents", isDirectory: true)
+        return libraryURL.appendingPathComponent("io.opensnek.OpenSnek.service.plist")
+    }
+
+    private func installLaunchAgent() throws { try installLaunchAgent(executablePath: executableURL.path, workingDirectoryPath: Bundle.main.bundleURL.deletingLastPathComponent().path) }
+
+    private func installLaunchAgent(executablePath: String, workingDirectoryPath: String) throws {
+        let launchAgentsDirectory = launchAgentURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: launchAgentsDirectory, withIntermediateDirectories: true, attributes: nil)
+
+        let plist = Self.launchAgentPropertyList(executablePath: executablePath, workingDirectoryPath: workingDirectoryPath)
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: launchAgentURL, options: .atomic)
+    }
+
+    private func currentLaunchAgentPropertyList() -> [String: Any]? {
+        guard fileManager.fileExists(atPath: launchAgentURL.path) else { return nil }
+        guard let data = try? Data(contentsOf: launchAgentURL) else { return nil }
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+        return plist
+    }
+
+    private func removeLaunchAgent() throws { if fileManager.fileExists(atPath: launchAgentURL.path) { try fileManager.removeItem(at: launchAgentURL) } }
+
+    nonisolated static func launchAgentPropertyList(executablePath: String, workingDirectoryPath: String) -> [String: Any] {
+        [
+            "Label": "io.opensnek.OpenSnek.service", "ProgramArguments": [executablePath, "--service-mode", "--login-start"], "RunAtLoad": true, "KeepAlive": false, "WorkingDirectory": workingDirectoryPath,
+            "StandardOutPath": ("~/Library/Logs/OpenSnek/service.stdout.log" as NSString).expandingTildeInPath, "StandardErrorPath": ("~/Library/Logs/OpenSnek/service.stderr.log" as NSString).expandingTildeInPath
+        ]
+    }
+}

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# MoveSnek ships a standalone set of source checks.
+set -euo pipefail
+exec "$(git rev-parse --show-toplevel)/OpenSnek/scripts/pre_push_checks.sh"

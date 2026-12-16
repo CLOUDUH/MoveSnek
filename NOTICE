@@ -1,0 +1,21 @@
+MoveSnek
+Modifications Copyright 2026 CLOUDUH
+https://github.com/CLOUDUH/MoveSnek
+
+Based on OpenSnek, Copyright 2026 OpenSnek contributors.
+https://github.com/gh123man/OpenSnek
+Apache License 2.0, reproduced in LICENSE.
+
+This independent macOS adaptation adds per-application button assignments,
+gestures, HID motion measurement, battery alerts and Logitech K780 support.
+It changes the device editor, DPI menu, background service, build tooling,
+update and issue links, tests and documentation. The application name and
+bundle identifier are retained for compatibility.
+
+OpenLogi by AprilNEA and contributors provided the gesture and application
+rule reference, configuration semantics and HID++ Fn inversion reference.
+https://github.com/AprilNEA/OpenLogi
+The Swift implementation does not bundle OpenLogi binaries or brand assets.
+
+OpenSnek also acknowledges OpenRazer for Razer USB protocol research.
+https://github.com/openrazer/openrazer
