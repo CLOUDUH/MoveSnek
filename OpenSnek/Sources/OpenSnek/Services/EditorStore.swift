@@ -346,6 +346,12 @@ import OpenSnekCore
         return editorController.currentButtonProfileDisplayName()
     }
 
+    var liveButtonBindings: [Int: ButtonBindingDraft] {
+        _ = usbButtonProfilesRevision
+        guard let device = deviceStore.selectedDevice else { return [:] }
+        return editorController.liveBindings(for: device)
+    }
+
     var liveButtonProfileDisplayName: String {
         _ = usbButtonProfilesRevision
         return editorController.liveButtonProfileDisplayName()

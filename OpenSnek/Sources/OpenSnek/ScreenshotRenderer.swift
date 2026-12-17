@@ -28,8 +28,11 @@ import SwiftUI
             configuration[family] = rules
         }
         var v3 = configuration[.basiliskV3Pro]
-        v3.global = [.dpiButton: .action(.missionControl), .back: .gesture(gestures), .thumbPaddle: .action(.mouseButton(.forward)), .frontSide: .action(.mouseButton(.back))]
+        v3.global = [
+            .tiltLeft: .action(.mouseButton(.tiltLeft, speed: 0.5)), .tiltRight: .action(.mouseButton(.tiltRight, speed: 0.2, trigger: .single)), .dpiButton: .action(.missionControl), .back: .gesture(gestures), .thumbPaddle: .action(.mouseButton(.forward)), .frontSide: .action(.mouseButton(.back))
+        ]
         if let next = HostShortcut("Ctrl+Tab"), let previous = HostShortcut("Ctrl+Shift+Tab") { v3.applications["com.google.Chrome"] = HostApplicationProfile(name: "Google Chrome", buttons: [.frontSide: .action(.shortcut(next)), .thumbPaddle: .action(.shortcut(previous))]) }
+        if let arrow = HostShortcut("Right") { v3.applications["com.microsoft.Excel"] = HostApplicationProfile(name: "Excel", buttons: [.tiltRight: .action(HostAction.shortcut(arrow).withTrigger(.single))]) }
         configuration[.basiliskV3Pro] = v3
         let suite = "io.opensnek.screenshots." + UUID().uuidString
         guard let defaults = UserDefaults(suiteName: suite) else { throw captureError("Could not isolate screenshot preferences") }
@@ -39,7 +42,13 @@ import SwiftUI
         try renderHostDevice(defaults: defaults, productID: 0x00EA, configuration: configuration, preview: .init(tab: .buttons, name: "device-tilt-app-rule", application: "com.google.Chrome", control: .tiltLeft), directory: directory)
         try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .performance, name: "v3-pro-performance"), directory: directory)
         try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .buttons, name: "v3-pro-buttons", control: .back), directory: directory)
+        try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .buttons, name: "v3-pro-pan", control: .tiltLeft), directory: directory)
         try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .buttons, name: "v3-pro-dpi-button", selectsDPIButton: true), directory: directory)
+        try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .buttons, name: "v3-pro-inherited", application: "com.google.Chrome", control: .back), directory: directory)
+        try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .buttons, name: "v3-pro-pan-right", control: .tiltRight), directory: directory)
+        try renderHostDevice(defaults: defaults, productID: 0x00AB, configuration: configuration, preview: .init(tab: .buttons, name: "v3-pro-tilt-shortcut", application: "com.microsoft.Excel", control: .tiltRight), directory: directory)
+        let chooser = HostActionChooser(selection: .action(.passthrough), global: nil, nativeTitle: "Pan Left", supportsGesture: false, choose: { _ in }, record: {})
+        try capture(chooser, size: CGSize(width: 484, height: 508), name: "button-action-chooser", directory: directory)
         var overflowing = configuration
         var rules = overflowing[.basiliskV4Hyperspeed]
         for index in 1...27 { rules.applications["example.preview.app\(index)"] = HostApplicationProfile(name: "Preview App \(index)") }

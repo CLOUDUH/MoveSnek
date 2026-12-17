@@ -94,11 +94,15 @@ public enum HostGesture: String, CaseIterable, Codable, Sendable {
     public var label: String { rawValue.capitalized }
 }
 
+/// Repetition policy for a horizontal arrow shortcut or pan binding.
+public enum HostTriggerMode: String, Codable, Sendable { case single, continuous }
+
 /// Actions executed in the macOS session. They are independent of device firmware bindings.
 public enum HostAction: Codable, Equatable, Sendable {
     case passthrough, disabled, missionControl, showDesktop, fullScreen, previousDesktop, nextDesktop
     case shortcut(HostShortcut)
-    case mouseButton(HostControl)
+    // Optional so existing button bindings remain readable in both directions.
+    case mouseButton(HostControl, speed: Double? = nil, trigger: HostTriggerMode? = nil)
     case performGesture(HostGesture)
 }
 
@@ -107,6 +111,7 @@ public struct HostShortcut: Codable, Equatable, Sendable {
     public let display: String
     public let keyCode: UInt16
     public let modifiers: UInt8
+    public var trigger: HostTriggerMode?
 
     public init?(_ text: String) {
         let parts = text.split(separator: "+", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

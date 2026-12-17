@@ -118,8 +118,8 @@ struct DeviceDetailView: View {
     @ViewBuilder private var buttonsContent: some View {
         if supportsHostActions {
             HostActionsPage(
-                availableDevice: selected, initialConfiguration: previewRules, initialApplication: previewApplication, initialControl: previewDPIButton && dpiButtonEditor == nil ? .dpiButton : previewControl, initialDPIButton: previewDPIButton && dpiButtonEditor != nil,
-                dpiButtonEditor: dpiButtonEditor, selectedApplication: $buttonApplication, updateThumbPaddle: { try await deviceStore.environment.backend.updateThumbPaddle($0) }
+                availableDevice: selected, onboardBindings: editorStore.liveButtonBindings, initialConfiguration: previewRules, initialApplication: previewApplication, initialControl: previewDPIButton && dpiButtonEditor == nil ? .dpiButton : previewControl,
+                initialDPIButton: previewDPIButton && dpiButtonEditor != nil, dpiButtonEditor: dpiButtonEditor, selectedApplication: $buttonApplication, updateThumbPaddle: { try await deviceStore.environment.backend.updateThumbPaddle($0) }
             ).id("\(selected.id)-\(selected.serial ?? "")-\(state?.active_onboard_profile ?? 0)")
             if hasSideAssignments, buttonApplication == nil {
                 DisclosureGroup("Onboard Button Bindings", isExpanded: $showsOnboardAssignments) {

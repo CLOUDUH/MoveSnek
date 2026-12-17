@@ -91,7 +91,7 @@ enum HostNativeMouseButton: UInt32, CaseIterable {
         case buttonDown(HostMouseDevice, HostControl, timestamp: UInt64, nativeClick: HostMouseClick?)
         case buttonUp(HostMouseDevice, HostControl)
         case motion(HostMouseDevice, dx: Int, dy: Int, timestamp: UInt64)
-        case scroll(HostMouseDevice, HostControl)
+        case scroll(HostMouseDevice, CGEvent, hidDelta: Int?)
         case deviceRemoved(HostMouseDevice)
         case captureReset
     }
@@ -362,7 +362,10 @@ enum HostNativeMouseButton: UInt32, CaseIterable {
                 }
             }
         }
-        if let context = scopedInputContext, isPointing || hasReservedInput { openScopedInput(device, context: context) }
+        if let context = scopedInputContext {
+            let pan = [kIOHIDElementUsagePageKey: 0x0C, kIOHIDElementUsageKey: 0x0238] as CFDictionary
+            if isPointing || hasReservedInput || (IOHIDDeviceCopyMatchingElements(device, pan, hidOptions) as? [IOHIDElement])?.isEmpty == false { openScopedInput(device, context: context) }
+        }
     }
 
     private func unregister(_ device: IOHIDDevice) {
@@ -638,14 +641,16 @@ enum HostNativeMouseButton: UInt32, CaseIterable {
     }
 
     private func consumeTilt(_ event: CGEvent) -> Bool {
-        // Preserve vertical motion and trackpad/momentum scroll. Horizontal wheel
-        // sign in Quartz changes with natural scrolling, so use the raw HID sign.
-        guard event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0, event.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 0, event.getIntegerValueField(.scrollWheelEventDeltaAxis2) != 0 else { return false }
-        guard let owner = eventOwner(event) else { return false }
-        let matching = panSamples.filter { $0.value.owner == owner && near(event.timestamp, $0.value.timestamp, tolerance: 20_000_000) }
-        guard matching.count == 1, let (id, sample) = matching.first else { return false }
-        panSamples.removeValue(forKey: id)
-        return handle?(.scroll(owner, sample.delta > 0 ? .tiltRight : .tiltLeft)) == true
+        guard WheelTilt.isDiscreteHorizontal(event), let owner = eventOwner(event) else { return false }
+        var match: UInt64?
+        for (id, sample) in panSamples where sample.owner == owner && near(event.timestamp, sample.timestamp, tolerance: 20_000_000) {
+            guard match == nil else { return false }
+            match = id
+        }
+        let delta = match.flatMap { panSamples.removeValue(forKey: $0)?.delta }
+        // Shift + a vertical wheel can also look like a horizontal Quartz event.
+        guard delta != nil || !event.flags.contains(.maskShift) else { return false }
+        return handle?(.scroll(owner, event, hidDelta: delta)) == true
     }
 
     private func senderID(_ event: CGEvent) -> UInt64? {

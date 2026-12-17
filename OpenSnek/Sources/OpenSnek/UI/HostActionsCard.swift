@@ -12,9 +12,11 @@ struct HostActionsPage: View {
     private let isPreview: Bool
     private let selectedApplication: Binding<String?>?
     private let updateThumbPaddle: ((HostThumbPaddleBinding.Request) async throws -> HostThumbPaddleBinding.Status)?
+    private let onboardBindings: [Int: ButtonBindingDraft]
     private let dpiButtonEditor: ButtonMappingTableCard?
 
     @State private var rules: HostDeviceRules
+    @State private var legacyPanSpeed = WheelTilt.defaultSpeed
     @State private var selectedControl: HostControl
     @State private var isDPIButtonSelected: Bool
     @State private var localApplication: String?
@@ -35,10 +37,11 @@ struct HostActionsPage: View {
     @State private var gestureDraft: [HostGesture: HostAction]?
 
     init(
-        availableDevice: MouseDevice?, initialConfiguration: HostConfiguration? = nil, initialApplication: String? = nil, initialControl: HostControl = .middle, initialDPIButton: Bool = false, dpiButtonEditor: ButtonMappingTableCard? = nil, selectedApplication: Binding<String?>? = nil,
-        updateThumbPaddle: ((HostThumbPaddleBinding.Request) async throws -> HostThumbPaddleBinding.Status)? = nil
+        availableDevice: MouseDevice?, onboardBindings: [Int: ButtonBindingDraft] = [:], initialConfiguration: HostConfiguration? = nil, initialApplication: String? = nil, initialControl: HostControl = .middle, initialDPIButton: Bool = false, dpiButtonEditor: ButtonMappingTableCard? = nil,
+        selectedApplication: Binding<String?>? = nil, updateThumbPaddle: ((HostThumbPaddleBinding.Request) async throws -> HostThumbPaddleBinding.Status)? = nil
     ) {
         self.availableDevice = availableDevice
+        self.onboardBindings = onboardBindings
         self.selectedApplication = selectedApplication
         self.updateThumbPaddle = updateThumbPaddle
         self.dpiButtonEditor = dpiButtonEditor
@@ -108,14 +111,6 @@ struct HostActionsPage: View {
     private var inheritedBinding: HostButtonBinding? { applicationID == nil ? nil : rules.global[selectedControl] }
 
     private var effectiveBinding: HostButtonBinding { rules.binding(for: selectedControl, application: applicationID) }
-
-    private var mode: HostButtonMode {
-        switch ownBinding {
-        case nil: applicationID == nil ? .action : .inherit
-        case .action: .action
-        case .gesture: .gesture
-        }
-    }
 
     private var sortedAppIDs: [String] {
         rules.applications.keys.sorted {
@@ -202,49 +197,50 @@ struct HostActionsPage: View {
     private var hostEditorCard: some View {
         Card(title: label(selectedControl), accessibilityIdentifier: "host-app-rules", fillsHeight: true) {
             if let applicationID, let name = rules.applications[applicationID]?.name { Label(name, systemImage: "app").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-            Picker("Mode", selection: Binding(get: { mode }, set: { value in setMode(value) })) {
-                if applicationID != nil { Text("Inherit Global").tag(HostButtonMode.inherit) }
-                Text("Action").tag(HostButtonMode.action)
-                if selectedControl.canTriggerGesture { Text("Gesture").tag(HostButtonMode.gesture) }
-            }.pickerStyle(.segmented).disabled(reservationInFlight).accessibilityIdentifier("host-button-mode")
-            Group { if mode == .inherit { inheritedSummary } else if mode == .gesture { DeviceControlGroup(title: "Gesture Actions", items: HostGesture.allCases.map(HostGestureRow.init)) { directionRow($0.gesture) } } else { actionRow } }.disabled(
-                reservationInFlight || (selectedControl == .dpiButton && mapping == nil))
-            if !selectedControl.canTriggerGesture { Text("The wheel sends single steps for this control. Assign an action to each step.").hintTextStyle() }
+            Group {
+                actionRow
+                if case .gesture = effectiveBinding { DeviceControlGroup(title: "Gesture Actions", items: HostGesture.allCases.map(HostGestureRow.init)) { directionRow($0.gesture) } }
+            }.disabled(reservationInFlight || (selectedControl == .dpiButton && mapping == nil))
             reservationControls
         }.id(selectedControl.rawValue + (applicationID ?? "global"))
     }
 
-    private var actionRow: some View {
-        let action: HostAction? = if case .action(let choice) = ownBinding, choice != .passthrough { choice } else { nil }
-        return HostInlineActionRow(
-            ruleID: "button-\(selectedControl.rawValue)", direction: nil, label: "Action", icon: selectedControl.mouseButtonIcon(for: availableDevice), detail: nil, action: action, inherited: nil, inheritanceLabel: fallbackLabel, allowsPassthrough: false,
-            onChange: { action in setBinding(action.map(HostButtonBinding.action) ?? (applicationID == nil ? nil : .action(.passthrough))) })
+    private func resolved(_ binding: HostButtonBinding?) -> HostButtonBinding? {
+        if case .action(let value) = binding { return .action(rules.action(for: value, application: applicationID)) }
+        return binding
     }
 
-    @ViewBuilder private var inheritedSummary: some View {
-        switch effectiveBinding {
-        case .action(let action): LabeledContent("Action", value: action == .passthrough ? fallbackLabel : HostActionChoice.display(action))
-        case .gesture(let gestures):
-            DeviceControlGroup(title: "Global Gesture Actions", items: HostGesture.allCases.map(HostGestureRow.init)) { row in
-                LabeledContent(row.gesture.label, value: gestures[row.gesture].map(HostActionChoice.display) ?? defaultActionLabel(row.gesture)).padding(.horizontal, 12).padding(.vertical, 7)
-            }
-        }
+    private var actionRow: some View {
+        let nativePan = HostActionPreset.nativePan(for: selectedControl, binding: onboardBinding)
+        return HostInlineActionRow(
+            ruleID: "button-\(selectedControl.rawValue)", direction: nil, label: "Action", icon: selectedControl.mouseButtonIcon(for: availableDevice), selection: .selection(for: resolved(ownBinding), canInherit: applicationID != nil),
+            global: applicationID == nil ? nil : .selection(for: resolved(inheritedBinding), canInherit: false), nativeTitle: fallbackLabel, supportsGesture: selectedControl.canTriggerGesture, nativePan: nativePan, legacyPanSpeed: legacyPanSpeed, onChange: chooseBinding)
     }
 
     private func directionRow(_ direction: HostGesture) -> some View {
-        let values: [HostGesture: HostAction] = if case .gesture(let actions) = ownBinding { actions } else { [:] }
-        let inherited: HostAction? = if case .gesture(let actions) = inheritedBinding { actions[direction] } else { nil }
+        let local: HostAction? = if case .gesture(let actions) = ownBinding { actions[direction] } else { nil }
+        let inherited: HostActionSelection? = if case .gesture(let actions) = inheritedBinding { .action(rules.action(for: actions[direction] ?? .passthrough, application: applicationID)) } else { nil }
+        let selection = local.map { HostActionSelection.action(rules.action(for: $0, application: applicationID)) } ?? (inherited == nil ? .action(.passthrough) : .global)
         return HostInlineActionRow(
-            ruleID: "\(selectedControl.rawValue)-\(direction.rawValue)", direction: direction, label: direction.label, icon: direction == .click ? selectedControl.mouseButtonIcon(for: availableDevice) : nil, detail: nil, action: values[direction], inherited: inherited,
-            inheritanceLabel: inherited == nil ? defaultActionLabel(direction) : "Inherit Global", allowsPassthrough: direction == .click && mapping == nil && inherited != nil, onChange: { action in setDirection(direction, action: action) })
+            ruleID: "\(selectedControl.rawValue)-\(direction.rawValue)", direction: direction, label: direction.label, icon: direction == .click ? selectedControl.mouseButtonIcon(for: availableDevice) : nil, selection: selection, global: inherited,
+            nativeTitle: direction == .click && mapping == nil ? fallbackLabel : "No Action", supportsGesture: false, legacyPanSpeed: legacyPanSpeed
+        ) { choice in
+            let action: HostAction?
+            switch choice {
+            case .global: action = nil
+            case .action(let value): action = value == .passthrough && inherited == nil ? nil : value
+            case .gesture: return
+            }
+            setBinding(HostActionSelection.updatingDirection(direction, action: action, local: ownBinding, global: inheritedBinding))
+        }
     }
+
+    private var onboardBinding: ButtonBindingDraft? { availableDevice.flatMap { selectedControl.buttonSlot(for: $0) }.flatMap { onboardBindings[$0] } }
 
     private var fallbackLabel: String {
-        if mapping != nil, reservationStatus == .ready || rules.manages(selectedControl) { return "No Action" }
-        return "Use Device Binding"
+        let reserved = mapping != nil && (reservationStatus == .ready || reservationStatus == .needsRestore || (reservationStatus == nil && rules.manages(selectedControl)))
+        return HostActionPreset.nativeTitle(selectedControl, family: family, binding: onboardBinding, reserved: reserved)
     }
-
-    private func defaultActionLabel(_ direction: HostGesture) -> String { direction == .click && mapping == nil ? "Use Device Binding" : "No Action" }
 
     private var mapping: HostThumbPaddleBinding.Mapping? { availableDevice.flatMap { HostThumbPaddleBinding.mapping(for: selectedControl, device: $0) } }
 
@@ -285,30 +281,20 @@ struct HostActionsPage: View {
         return rules.global[control]
     }
 
-    private func setMode(_ mode: HostButtonMode) {
-        guard mode != self.mode else { return }
+    private func chooseBinding(_ selection: HostActionSelection) {
         if case .gesture(let actions) = ownBinding { gestureDraft = actions }
-        switch mode {
-        case .inherit: setBinding(nil)
-        case .action:
-            let click: HostAction
-            switch effectiveBinding {
-            case .gesture(let actions): click = actions[.click] ?? .passthrough
-            case .action(let action): click = action
-            }
-            setBinding(click == .passthrough && applicationID == nil ? nil : .action(click))
+        switch selection {
+        case .global:
+            gestureDraft = nil
+            setBinding(nil)
+        case .action(let action): setBinding(action == .passthrough && applicationID == nil ? nil : .action(action))
         case .gesture:
-            guard selectedControl.canTriggerGesture else { return }
+            guard selectedControl.canTriggerGesture, case .action(let previous) = effectiveBinding else { return }
             var actions = gestureDraft ?? [:]
-            if case .action(let action) = effectiveBinding { actions[.click] = action == .passthrough ? nil : rules.action(for: action, application: applicationID) }
+            let click = rules.action(for: previous, application: applicationID)
+            if click != .passthrough || inheritedBinding != nil { actions[.click] = click } else { actions[.click] = nil }
             setBinding(.gesture(actions))
         }
-    }
-
-    private func setDirection(_ direction: HostGesture, action: HostAction?) {
-        guard case .gesture(var bindings) = ownBinding else { return }
-        bindings[direction] = action
-        setBinding(.gesture(bindings))
     }
 
     private func setBinding(_ binding: HostButtonBinding?) {
@@ -464,6 +450,7 @@ struct HostActionsPage: View {
     }
 
     private func refresh() {
+        if !isPreview { legacyPanSpeed = WheelTilt.legacySpeed(for: family) }
         reloadRules()
         if !isPreview { refreshPermissions() }
     }
@@ -497,9 +484,6 @@ private struct PhysicalButtonItem {
     var gesture = false
     let identifier: String
 }
-
-/// Controls how the selected button behaves in the current scope.
-private enum HostButtonMode: Hashable { case inherit, action, gesture }
 
 /// Describes one icon in the application chooser.
 private struct ApplicationScopeTile {
@@ -535,13 +519,15 @@ private struct HostInlineActionRow: View {
     let direction: HostGesture?
     let label: String
     let icon: String?
-    let detail: String?
-    let action: HostAction?
-    let inherited: HostAction?
-    let inheritanceLabel: String
-    var allowsPassthrough = true
-    let onChange: (HostAction?) -> Void
+    let selection: HostActionSelection
+    let global: HostActionSelection?
+    let nativeTitle: String
+    let supportsGesture: Bool
+    var nativePan: HostControl?
+    let legacyPanSpeed: Double
+    let onChange: (HostActionSelection) -> Void
 
+    @State private var isChoosing = false
     @State private var isEnteringShortcut = false
     @State private var isRecordingShortcut = false
     @State private var shortcutText = ""
@@ -553,8 +539,35 @@ private struct HostInlineActionRow: View {
                 Spacer(minLength: 8)
                 actionMenu
             }
-            if isEnteringShortcut { shortcutEditor }
+            if isEnteringShortcut {
+                shortcutEditor
+            } else if let action = editableAction {
+                if direction != .click, let mode = action.triggerMode(default: defaultTrigger) { HostTriggerPicker(mode: mode, ruleID: ruleID) { value in onChange(.action(action.withTrigger(value))) } }
+                if let pan = WheelTilt.pan(for: action, legacySpeed: legacyPanSpeed) {
+                    PanSpeedSlider(control: pan.control, speed: pan.speed, ruleID: ruleID) { value in onChange(.action(.mouseButton(pan.control, speed: value, trigger: action.triggerMode(default: defaultTrigger)))) }.id(pan.control)
+                }
+            }
         }.padding(.horizontal, 12).padding(.vertical, 6).frame(minHeight: 34)
+    }
+
+    // Native tilts repeat in firmware. A gesture click is dispatched on release.
+    private var defaultTrigger: HostTriggerMode { direction == nil && !supportsGesture ? .continuous : .single }
+
+    private var editableAction: HostAction? {
+        guard case .action(let action) = current else { return nil }
+        if action == .passthrough, let nativePan { return .mouseButton(nativePan, speed: legacyPanSpeed) }
+        return action
+    }
+
+    private func chooseAction(_ action: HostAction) {
+        let previous = editableAction
+        var updated = action
+        if let pan = WheelTilt.pan(for: action, legacySpeed: legacyPanSpeed) {
+            let oldSpeed = current.pan(nativePan: nativePan, legacySpeed: legacyPanSpeed)?.speed
+            updated = .mouseButton(pan.control, speed: oldSpeed ?? pan.speed)
+        }
+        if direction != .click, let mode = previous?.triggerMode(default: defaultTrigger) { updated = updated.withTrigger(mode) }
+        onChange(.action(updated))
     }
 
     @ViewBuilder private var ruleLabel: some View {
@@ -565,31 +578,35 @@ private struct HostInlineActionRow: View {
                 Image(systemName: direction).font(.system(size: 14, weight: .semibold)).frame(width: 24, height: 24).accessibilityHidden(true)
             }.fontWeight(.medium)
         } else {
-            MouseBindingLabel(text: label, icon: icon, detail: detail).fontWeight(.medium)
+            MouseBindingLabel(text: label, icon: icon).fontWeight(.medium)
         }
     }
 
-    private var actionMenu: some View {
-        Menu {
-            ForEach(HostActionChoice.allCases.filter { $0.directionSymbol == nil && (allowsPassthrough || $0 != .passthrough) }, id: \.self) { choice in
-                Button {
-                    choose(choice)
-                } label: {
-                    let selected = !isEnteringShortcut && choice == HostActionChoice(action: action)
-                    let title = choice == .inherit ? inheritanceTitle : choice.label
-                    if selected { Label(title, systemImage: "checkmark") } else if let direction = choice.directionSymbol { Label(title, systemImage: direction) } else { MouseBindingLabel(text: title, icon: choice.mouseIcon, size: nil) }
-                }
-            }
-        } label: {
-            let title = action.map(HostActionChoice.display) ?? inheritanceTitle
-            let choice = HostActionChoice(action: action ?? inherited)
-            if let direction = choice.directionSymbol { Label(title, systemImage: direction).lineLimit(1) } else { MouseBindingLabel(text: title, icon: choice.mouseIcon, size: nil).lineLimit(1) }
-        }.fixedSize(horizontal: true, vertical: false).accessibilityLabel("\(label) action").accessibilityIdentifier("host-rule-\(ruleID)")
-    }
+    private var current: HostActionSelection { selection == .global ? global ?? .action(.passthrough) : selection }
 
-    private var inheritanceTitle: String {
-        guard let inherited else { return inheritanceLabel }
-        return "\(inheritanceLabel) · \(HostActionChoice.display(inherited))"
+    private var actionMenu: some View {
+        let value = current.presentation(nativeTitle: nativeTitle)
+        return Button {
+            isChoosing.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: value.symbol).foregroundStyle(.secondary)
+                Text(value.title).lineLimit(1)
+                if selection == .global { Text("Global").font(.caption).foregroundStyle(.secondary) }
+                Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+            }
+        }.help(value.title).accessibilityLabel("\(label) action").accessibilityValue(value.title).accessibilityIdentifier("host-rule-\(ruleID)").popover(isPresented: $isChoosing) {
+            HostActionChooser(selection: selection, global: global, nativeTitle: nativeTitle, supportsGesture: supportsGesture) { choice in
+                isChoosing = false
+                isEnteringShortcut = false
+                if case .action(let action) = choice { chooseAction(action) } else { onChange(choice) }
+            } record: {
+                isChoosing = false
+                if case .action(.shortcut(let shortcut)) = current { shortcutText = shortcut.display } else { shortcutText = "" }
+                isEnteringShortcut = true
+                isRecordingShortcut = true
+            }
+        }
     }
 
     private var shortcutEditor: some View {
@@ -605,121 +622,73 @@ private struct HostInlineActionRow: View {
         }
     }
 
-    private func choose(_ choice: HostActionChoice) {
-        if choice == .shortcut {
-            if case .shortcut(let shortcut) = action { shortcutText = shortcut.display } else { shortcutText = "" }
-            isEnteringShortcut = true
-            isRecordingShortcut = true
-        } else {
-            isEnteringShortcut = false
-            onChange(choice.action(""))
-        }
-    }
-
     private func saveShortcut() {
         guard let shortcut = HostShortcut(shortcutText) else { return }
         commitShortcut(shortcut)
     }
 
     private func commitShortcut(_ shortcut: HostShortcut) {
-        onChange(.shortcut(shortcut))
+        chooseAction(.shortcut(shortcut))
         isEnteringShortcut = false
     }
 }
 
-/// Represents the action picker separately from its editable shortcut value.
-private enum HostActionChoice: CaseIterable {
-    case inherit, passthrough, disabled, mouseBack, mouseForward, mouseMiddle, up, down, left, right, missionControl, showDesktop, fullScreen, previousDesktop, nextDesktop, shortcut
+/// One binding can override the global mode without changing any sibling action.
+private struct HostTriggerPicker: View {
+    let mode: HostTriggerMode
+    let ruleID: String
+    let commit: (HostTriggerMode) -> Void
 
-    init(action: HostAction?) {
-        switch action {
-        case nil: self = .inherit
-        case .passthrough: self = .passthrough
-        case .disabled: self = .disabled
-        case .missionControl: self = .missionControl
-        case .showDesktop: self = .showDesktop
-        case .fullScreen: self = .fullScreen
-        case .previousDesktop: self = .previousDesktop
-        case .nextDesktop: self = .nextDesktop
-        case .performGesture(.up): self = .up
-        case .performGesture(.down): self = .down
-        case .performGesture(.left): self = .left
-        case .performGesture(.right): self = .right
-        case .performGesture(.click): self = .passthrough
-        case .shortcut: self = .shortcut
-        case .mouseButton(.back): self = .mouseBack
-        case .mouseButton(.forward): self = .mouseForward
-        case .mouseButton(.middle): self = .mouseMiddle
-        case .mouseButton: self = .passthrough
-        }
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("Trigger", systemImage: "repeat").foregroundStyle(.secondary).fixedSize()
+            Picker("Trigger", selection: Binding(get: { mode }, set: { value in if value != mode { commit(value) } })) {
+                Text("Single").tag(HostTriggerMode.single)
+                Text("Continuous").tag(HostTriggerMode.continuous)
+            }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 220).accessibilityIdentifier("host-trigger-\(ruleID)")
+        }.frame(maxWidth: .infinity, alignment: .trailing).padding(.vertical, 3)
+    }
+}
+
+/// The draft belongs to one row. A drag commits a single rule edit on release.
+private struct PanSpeedSlider: View {
+    let control: HostControl
+    let speed: Double
+    let ruleID: String
+    let commit: (Double) -> Void
+    @State private var draft: Double?
+
+    var body: some View {
+        let value = draft ?? speed
+        let formatted = String(format: "%.1f×", value)
+        let name = control == .tiltLeft ? "Pan Left" : "Pan Right"
+        HStack(spacing: 8) {
+            Label("Speed", systemImage: "speedometer").foregroundStyle(.secondary).fixedSize()
+            Slider(
+                value: Binding(
+                    get: { draft ?? speed },
+                    set: { newValue in
+                        let value = WheelTilt.normalizedSpeed(newValue)
+                        if draft != nil { draft = value } else if speed != value { commit(value) }
+                    }), in: WheelTilt.speedRange,
+                onEditingChanged: { editing in
+                    if editing {
+                        draft = speed
+                    } else if let pending = draft {
+                        draft = nil
+                        if speed != pending { commit(pending) }
+                    }
+                }
+            ).frame(minWidth: 76, maxWidth: 220).help("0.0× stops panning. 1.0× uses the original speed.").accessibilityLabel("\(name) speed").accessibilityValue(formatted).accessibilityIdentifier("host-pan-speed-\(ruleID)")
+            Text(formatted).monospacedDigit().fixedSize()
+            Button {
+                commit(WheelTilt.defaultSpeed)
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+            }.buttonStyle(.plain).disabled(value == WheelTilt.defaultSpeed).help("Reset to 1.0×").accessibilityLabel("Reset \(name) speed").accessibilityIdentifier("host-pan-reset-\(ruleID)")
+        }.frame(maxWidth: .infinity, alignment: .trailing).padding(.vertical, 3)
     }
 
-    var directionSymbol: String? {
-        switch self {
-        case .up: "arrow.up"
-        case .down: "arrow.down"
-        case .left: "arrow.left"
-        case .right: "arrow.right"
-        default: nil
-        }
-    }
-
-    var mouseIcon: String? {
-        switch self {
-        case .mouseBack: MouseBindingIcon.action(for: .mouseBack)
-        case .mouseForward: MouseBindingIcon.action(for: .mouseForward)
-        case .mouseMiddle: MouseBindingIcon.action(for: .middleClick)
-        default: nil
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .inherit: "Inherit"
-        case .passthrough: "Keep Physical Action"
-        case .disabled: "Disabled"
-        case .mouseBack: "Mouse Back"
-        case .mouseForward: "Mouse Forward"
-        case .mouseMiddle: "Mouse Middle Click"
-        case .up: "Up"
-        case .down: "Down"
-        case .left: "Left"
-        case .right: "Right"
-        case .missionControl: "Mission Control"
-        case .showDesktop: "Show Desktop"
-        case .fullScreen: "Toggle Full Screen"
-        case .previousDesktop: "Previous Desktop"
-        case .nextDesktop: "Next Desktop"
-        case .shortcut: "Keyboard Shortcut"
-        }
-    }
-
-    func action(_ shortcutText: String) -> HostAction? {
-        switch self {
-        case .inherit: nil
-        case .passthrough: .passthrough
-        case .disabled: .disabled
-        case .mouseBack: .mouseButton(.back)
-        case .mouseForward: .mouseButton(.forward)
-        case .mouseMiddle: .mouseButton(.middle)
-        case .up: .performGesture(.up)
-        case .down: .performGesture(.down)
-        case .left: .performGesture(.left)
-        case .right: .performGesture(.right)
-        case .missionControl: .missionControl
-        case .showDesktop: .showDesktop
-        case .fullScreen: .fullScreen
-        case .previousDesktop: .previousDesktop
-        case .nextDesktop: .nextDesktop
-        case .shortcut: HostShortcut(shortcutText).map(HostAction.shortcut)
-        }
-    }
-
-    static func display(_ action: HostAction) -> String {
-        if case .shortcut(let shortcut) = action { return shortcut.display }
-        if case .mouseButton(let control) = action, control != .back && control != .forward && control != .middle { return control.label }
-        return HostActionChoice(action: action).label
-    }
 }
 
 /// Measures both button cards at their fitted widths and gives them the same panel height.

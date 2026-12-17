@@ -35,7 +35,12 @@ import OpenSnekCore
         switch action {
         case .passthrough, .disabled, .performGesture: return false
         case .shortcut(let shortcut): return postKeys(keyCode: shortcut.keyCode, flags: Self.flags(for: shortcut.modifiers))
-        case .mouseButton(let control): return postClick(control)
+        case .mouseButton(let control, let speed, _) where control == .tiltLeft || control == .tiltRight:
+            if let speed, WheelTilt.normalizedSpeed(speed) == 0 { return true }
+            guard let pan = WheelTilt.panEvent(for: control, speed: speed ?? WheelTilt.defaultSpeed) else { return false }
+            pan.post(tap: .cghidEventTap)
+            return true
+        case .mouseButton(let control, _, _): return postClick(control)
         case .missionControl: return postDockNotification("com.apple.expose.awake") || postSystemShortcut(.missionControl)
         case .showDesktop: return postDockNotification("com.apple.showdesktop.awake") || postSystemShortcut(.showDesktop)
         case .fullScreen: return toggleFullScreen(target: target)

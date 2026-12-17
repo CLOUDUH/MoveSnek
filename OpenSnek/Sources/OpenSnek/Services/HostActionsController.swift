@@ -24,8 +24,11 @@ import OpenSnekCore
     private var configuration = HostConfiguration.initial
     var reservationsChanged: (() -> Void)?
     private var presses: [HostMouseDevice: Press] = [:] { didSet { input.setGestureMotionActive(!presses.isEmpty) } }
+    private var tiltBursts: [HostMouseDevice: WheelTilt.PulseGate] = [:]
+    private let heldActions = HostActionRepeater()
     private var configuredGestures: [HostDeviceFamily: Set<HostControl>] = [:]
     private var configuredNativeButtons: Set<HostControl> = []
+    private var legacyTiltSpeeds: [HostDeviceFamily: Double] = [:]
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var lastStartError: String?
     private var retryCaptureAt: ContinuousClock.Instant?
@@ -48,7 +51,9 @@ import OpenSnekCore
             return press.recognized ? .suppress : .track
         }
         input.cancelLostPress = { [weak self] device, control in
-            guard let self, presses[device]?.control == control else { return }
+            guard let self else { return }
+            heldActions.cancel(device: device, control: control)
+            guard presses[device]?.control == control else { return }
             presses.removeValue(forKey: device)
         }
     }
@@ -134,11 +139,17 @@ import OpenSnekCore
         input.stop()
         clearReservationCheck()
         releaseOwnership()
-        presses.removeAll()
-        output.reset()
+        resetActiveInput()
         lastStartError = nil
         retryCaptureAt = nil
         preferencesDirty = true
+    }
+
+    private func resetActiveInput() {
+        heldActions.cancelAll()
+        tiltBursts.removeAll()
+        presses.removeAll()
+        output.reset()
     }
 
     private func observePreferences() {
@@ -166,6 +177,8 @@ import OpenSnekCore
         let previous = configuration
         configuration = HostConfiguration.load()
         if previous != configuration {
+            heldActions.cancelAll()
+            tiltBursts.removeAll()
             cancelReservationTask()
             reservationsChanged?()
         }
@@ -188,7 +201,12 @@ import OpenSnekCore
                 }
             }
         }
-        input.capturesTilt = configuredNativeButtons.contains(.tiltLeft) || configuredNativeButtons.contains(.tiltRight)
+        legacyTiltSpeeds.removeAll(keepingCapacity: true)
+        for family in HostDeviceFamily.allCases {
+            let speed = WheelTilt.legacySpeed(for: family)
+            if speed != WheelTilt.defaultSpeed { legacyTiltSpeeds[family] = speed }
+        }
+        input.capturesTilt = !legacyTiltSpeeds.isEmpty || configuredNativeButtons.contains(.tiltLeft) || configuredNativeButtons.contains(.tiltRight) || configuration[.basiliskV3Pro].enabled
         updateReservedMotionOwners()
         preferencesDirty = false
         refreshCapture()
@@ -196,7 +214,7 @@ import OpenSnekCore
 
     private func refreshCapture() {
         // Keep consuming a verified marker if the user clears the last action before restoring the button.
-        guard !configuredNativeButtons.isEmpty || !reservations.isEmpty else {
+        guard !configuredNativeButtons.isEmpty || input.capturesTilt || !reservations.isEmpty else {
             if input.isRunning { input.stop() }
             clearReservationCheck()
             releaseOwnership()
@@ -244,22 +262,27 @@ import OpenSnekCore
         case let .buttonDown(device, control, timestamp, nativeClick): return begin(device: device, control: control, timestamp: timestamp, nativeClick: nativeClick)
         case let .buttonUp(device, control): return end(device: device, control: control)
         case let .motion(device, dx, dy, timestamp): return move(device: device, dx: dx, dy: dy, timestamp: timestamp)
-        case let .scroll(device, control):
+        case let .scroll(device, event, delta):
             guard let family = device.family else { return false }
             let rules = configuration[family]
-            guard rules.enabled else { return false }
-            let application = NSWorkspace.shared.frontmostApplication
-            guard case .action(let action) = rules.binding(for: control, application: application?.bundleIdentifier) else { return false }
-            return perform(rules.action(for: action, application: application?.bundleIdentifier), target: application?.processIdentifier)
+            let speed = legacyTiltSpeeds[family] ?? WheelTilt.defaultSpeed
+            guard speed != WheelTilt.defaultSpeed || rules.enabled else { return false }
+            let application = rules.enabled && !rules.applications.isEmpty ? NSWorkspace.shared.frontmostApplication : nil
+            let identifier = application?.bundleIdentifier
+            let action = WheelTilt.resolve(event, hidDelta: delta, family: family, legacySpeed: speed, rules: rules, application: identifier) { control, mode in tiltBursts[device, default: .init()].accepts(control, mode: mode, application: identifier, timestamp: event.timestamp) }
+            if action == .disabled { return true }
+            guard action != .passthrough else { return false }
+            return perform(action, device: device, target: application?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier)
         case let .deviceRemoved(device):
+            heldActions.cancel(device: device)
+            tiltBursts.removeValue(forKey: device)
             presses.removeValue(forKey: device)
             if reservationDevices.removeValue(forKey: device) != nil { cancelReservationTask() }
             reservationReadFailures.removeValue(forKey: device)
             if reservations[device] != nil { reservations.removeValue(forKey: device) }
             return false
         case .captureReset:
-            presses.removeAll()
-            output.reset()
+            resetActiveInput()
             return false
         }
     }
@@ -281,7 +304,7 @@ import OpenSnekCore
         case .action(let binding):
             let action = rules.action(for: binding, application: identifier)
             if action == .mouseButton(device.nativeMouseControl(for: control)) { return false }
-            return perform(action, target: application?.processIdentifier)
+            return performHeld(action, device: device, control: control, target: application?.processIdentifier)
         }
     }
 
@@ -294,7 +317,7 @@ import OpenSnekCore
         if let gesture, let action = press.gestures[gesture] {
             let reportsTiming = AppLog.currentLevel == .debug
             let dispatch = reportsTiming ? DispatchTime.now().uptimeNanoseconds : 0
-            _ = perform(action, target: press.processID)
+            _ = performHeld(action, device: device, control: press.control, target: press.processID)
             if reportsTiming {
                 let posted = DispatchTime.now().uptimeNanoseconds
                 func elapsed(from: UInt64, to: UInt64) -> String { String(format: "%.1f", (Double(to) - Double(from)) / 1_000_000) }
@@ -308,17 +331,31 @@ import OpenSnekCore
     }
 
     private func end(device: HostMouseDevice, control: HostControl) -> Bool {
+        heldActions.cancel(device: device, control: control)
         guard let completed = presses[device], completed.control == control else { return false }
         presses.removeValue(forKey: device)
         guard completed.tracker.release() == .click else { return true }
         let action = completed.gestures[.click] ?? .passthrough
-        if action == .passthrough, completed.processID == NSWorkspace.shared.frontmostApplication?.processIdentifier { _ = output.postClick(device.nativeMouseControl(for: control), original: completed.nativeClick) } else { _ = perform(action, target: completed.processID) }
+        if action == .passthrough, completed.processID == NSWorkspace.shared.frontmostApplication?.processIdentifier { _ = output.postClick(device.nativeMouseControl(for: control), original: completed.nativeClick) } else { _ = perform(action, device: device, target: completed.processID) }
         return true
     }
 
-    private func perform(_ action: HostAction, target: pid_t?) -> Bool {
+    private func performHeld(_ action: HostAction, device: HostMouseDevice, control: HostControl, target: pid_t?) -> Bool {
+        guard perform(action, device: device, target: target) else { return false }
+        guard let target, action.triggerMode(default: .single) == .continuous else { return true }
+        let legacySpeed = device.family.flatMap { legacyTiltSpeeds[$0] } ?? WheelTilt.defaultSpeed
+        if WheelTilt.pan(for: action, legacySpeed: legacySpeed)?.speed == 0 { return true }
+        heldActions.start(device: device, control: control) { [weak self] in
+            guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { return false }
+            return self.perform(action, device: device, target: target)
+        }
+        return true
+    }
+
+    private func perform(_ action: HostAction, device: HostMouseDevice, target: pid_t?) -> Bool {
         if action == .disabled { return true }
         if case .shortcut = action { guard let target, NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { return false } }
+        if case .mouseButton(let control, nil, _) = action, control == .tiltLeft || control == .tiltRight, let family = device.family, let speed = legacyTiltSpeeds[family] { return output.post(.mouseButton(control, speed: speed), target: target) }
         return output.post(action, target: target)
     }
 }
